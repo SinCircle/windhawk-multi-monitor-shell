@@ -4,7 +4,7 @@
 // @name:zh-CN      多屏随行：Alt+Tab、开始菜单、通知与桌面
 // @description     Per-monitor Alt+Tab, Start, notifications, and Win+D show desktop.
 // @description:zh-CN 让 Alt+Tab、开始菜单与通知跟随鼠标屏幕，Win+D 仅最小化或恢复当前屏幕的窗口。
-// @version         0.3.0
+// @version         0.3.1
 // @author          SinCircle; Local integration; L3r0y, m417z and easyatm (upstream)
 // @include         explorer.exe
 // @architecture    amd64
@@ -144,6 +144,225 @@
 #include <vector>
 #include <dwmapi.h>
 #include <winrt/windows.foundation.collections.h>
+
+// Shared implementation embedded in each single-file Windhawk mod.
+// Cache only successful lookups, keyed by the PE/PDB identity and symbol schema.
+#include <windows.h>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <string_view>
+#include <vector>
+#include <algorithm>
+#include <iterator>
+#include <type_traits>
+
+namespace StartupSupport {
+struct SymbolHook {
+    std::vector<std::wstring> names;
+    void** original = nullptr;
+    void* replacement = nullptr;
+    bool optional = false;
+    void* address = nullptr;
+    template<class T>
+    SymbolHook(std::initializer_list<std::wstring_view> symbols, T** output,
+               std::type_identity_t<T*> hook = nullptr, bool allowMissing = false)
+        : original(reinterpret_cast<void**>(output)),
+          replacement(reinterpret_cast<void*>(hook)), optional(allowMissing) {
+        for (auto name : symbols) names.emplace_back(name);
+    }
+};
+template<size_t N>
+void Append(std::vector<SymbolHook>& target, SymbolHook (&items)[N]) {
+    target.insert(target.end(), std::make_move_iterator(std::begin(items)),
+                  std::make_move_iterator(std::end(items)));
+}
+inline bool Cancelled(HANDLE stop) {
+    return stop && WaitForSingleObject(stop, 0) == WAIT_OBJECT_0;
+}
+
+inline std::vector<uint64_t> CacheIdentity(HMODULE module,
+        const std::vector<SymbolHook>& hooks, bool decorated) {
+    const auto* base = reinterpret_cast<const BYTE*>(module);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (!base || dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return {};
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return {};
+    DWORD imageSize = nt->OptionalHeader.SizeOfImage;
+    auto debug = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG];
+    if (!debug.VirtualAddress || debug.VirtualAddress >= imageSize ||
+        debug.Size > imageSize - debug.VirtualAddress) return {};
+    uint64_t guid[2]{}; DWORD age = 0; bool hasPdb = false;
+    for (DWORD offset = 0; offset + sizeof(IMAGE_DEBUG_DIRECTORY) <= debug.Size;
+         offset += sizeof(IMAGE_DEBUG_DIRECTORY)) {
+        const auto* entry = reinterpret_cast<const IMAGE_DEBUG_DIRECTORY*>(base + debug.VirtualAddress + offset);
+        if (entry->Type != IMAGE_DEBUG_TYPE_CODEVIEW || entry->SizeOfData < 24 ||
+            entry->AddressOfRawData >= imageSize ||
+            entry->SizeOfData > imageSize - entry->AddressOfRawData) continue;
+        const BYTE* data = base + entry->AddressOfRawData;
+        if (memcmp(data, "RSDS", 4)) continue;
+        memcpy(guid, data + 4, sizeof(guid)); memcpy(&age, data + 20, sizeof(age));
+        hasPdb = true; break;
+    }
+    if (!hasPdb) return {};
+    uint64_t schema = 14695981039346656037ULL;
+    auto hash = [&](uint64_t value) { schema = (schema ^ value) * 1099511628211ULL; };
+    hash(decorated); hash(hooks.size());
+    for (const auto& hook : hooks) {
+        hash(hook.optional); hash(hook.names.size());
+        for (const auto& name : hook.names) { hash(name.size()); for (wchar_t ch : name) hash(ch); }
+    }
+    return {1, nt->FileHeader.Machine, nt->FileHeader.TimeDateStamp, imageSize,
+            guid[0], guid[1], age, schema, hooks.size()};
+}
+
+// Resolve all entries before registering any hook. A failed download does not
+// leave partial hooks or Windhawk's hours-long negative symbol-cache entry.
+inline bool Resolve(HMODULE module, PCWSTR cacheKey, std::vector<SymbolHook>& hooks,
+                    bool decorated, HANDLE stop) {
+    if (hooks.empty()) return true;
+    if (!module || Cancelled(stop)) return false;
+    for (auto& hook : hooks) hook.address = nullptr;
+    const auto identity = CacheIdentity(module, hooks, decorated);
+    const auto base = reinterpret_cast<uintptr_t>(module);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    const DWORD imageSize = nt->OptionalHeader.SizeOfImage;
+    if (!identity.empty()) {
+        std::vector<uint64_t> cached(identity.size() + hooks.size());
+        const size_t bytes = cached.size() * sizeof(uint64_t);
+        if (Wh_GetBinaryValue(cacheKey, cached.data(), bytes) == bytes &&
+            std::equal(identity.begin(), identity.end(), cached.begin())) {
+            bool valid = true;
+            for (size_t i = 0; i < hooks.size(); ++i) {
+                const auto rva = cached[identity.size() + i];
+                if (rva >= imageSize || (!rva && !hooks[i].optional)) { valid = false; break; }
+            }
+            if (valid) {
+                for (size_t i = 0; i < hooks.size(); ++i) {
+                    auto rva = cached[identity.size() + i];
+                    hooks[i].address = rva ? reinterpret_cast<void*>(base + rva) : nullptr;
+                }
+                Wh_Log(L"Startup symbol cache hit: %s (%zu entries)", cacheKey, hooks.size());
+                return !Cancelled(stop);
+            }
+        }
+    }
+    WH_FIND_SYMBOL symbol{};
+    // First try the on-disk PDB without contacting a symbol server.
+    WH_FIND_SYMBOL_OPTIONS options{sizeof(options), L"", decorated};
+    HANDLE search = Wh_FindFirstSymbol(module, &options, &symbol);
+    if (!search && !Cancelled(stop)) {
+        options.symbolServer = nullptr;
+        search = Wh_FindFirstSymbol(module, &options, &symbol);
+    }
+    if (!search) return false;
+    size_t remaining = hooks.size();
+    do {
+        if (Cancelled(stop)) break;
+        PCWSTR name = decorated ? symbol.symbolDecorated : symbol.symbol;
+        if (!name) continue;
+        for (auto& hook : hooks) {
+            if (hook.address || std::find(hook.names.begin(), hook.names.end(), name) == hook.names.end()) continue;
+            auto address = reinterpret_cast<uintptr_t>(symbol.address);
+            if (address <= base || address - base >= imageSize) continue;
+            hook.address = symbol.address; --remaining;
+        }
+        if (!remaining) break;
+    } while (Wh_FindNextSymbol(search, &symbol));
+    Wh_FindCloseSymbol(search);
+    if (Cancelled(stop)) return false;
+    for (const auto& hook : hooks) if (!hook.address && !hook.optional) {
+        Wh_Log(L"Startup symbol not available yet: %s", hook.names.front().c_str());
+        return false;
+    }
+    if (!identity.empty()) {
+        auto record = identity;
+        for (const auto& hook : hooks) record.push_back(hook.address ? reinterpret_cast<uintptr_t>(hook.address) - base : 0);
+        Wh_SetBinaryValue(cacheKey, record.data(), record.size() * sizeof(uint64_t));
+    }
+    return true;
+}
+
+inline bool Install(std::vector<SymbolHook>& hooks, HANDLE stop) {
+    std::vector<void*> queued;
+    auto rollback = [&] {
+        for (void* address : queued) Wh_RemoveFunctionHook(address);
+        if (!queued.empty()) Wh_ApplyHookOperations();
+    };
+    for (auto& hook : hooks) {
+        if (Cancelled(stop)) { rollback(); return false; }
+        if (!hook.address) { if (hook.original) *hook.original = nullptr; continue; }
+        if (!hook.replacement) { if (hook.original) *hook.original = hook.address; continue; }
+        if (!Wh_SetFunctionHook(hook.address, hook.replacement, hook.original)) {
+            rollback(); return false;
+        }
+        queued.push_back(hook.address);
+    }
+    if (Cancelled(stop) || (!queued.empty() && !Wh_ApplyHookOperations())) { rollback(); return false; }
+    return true;
+}
+
+enum class Result { Waiting, Retry, Ready };
+class Worker {
+    HANDLE stop_ = nullptr, begin_ = nullptr, thread_ = nullptr;
+    Result (*attempt_)(HANDLE) = nullptr;
+    PCWSTR prefix_ = nullptr;
+    static DWORD WINAPI Entry(void* data) { return static_cast<Worker*>(data)->Run(); }
+    DWORD Run() {
+        HANDLE events[]{stop_, begin_};
+        if (WaitForMultipleObjects(2, events, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) return 0;
+        HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        ULONGLONG started = GetTickCount64(); unsigned failures = 0, attempts = 0;
+        int lastState = -1;
+        const std::wstring stateKey = std::wstring(prefix_) + L"-state";
+        Wh_SetIntValue((std::wstring(prefix_) + L"-pid").c_str(), GetCurrentProcessId());
+        while (!Cancelled(stop_)) {
+            Result result = Result::Retry;
+            try { result = attempt_(stop_); } catch (...) { Wh_Log(L"Deferred startup failed; retry scheduled"); }
+            if (Cancelled(stop_)) break;
+            if (result != Result::Waiting) ++attempts;
+            if (lastState != int(result)) {
+                Wh_SetStringValue(stateKey.c_str(), result == Result::Ready ? L"ready" :
+                                  result == Result::Waiting ? L"waiting-for-shell" : L"retrying");
+                lastState = int(result);
+            }
+            if (result == Result::Ready) {
+                Wh_SetIntValue((std::wstring(prefix_) + L"-elapsed-ms").c_str(),
+                    static_cast<int>(std::min<ULONGLONG>(GetTickCount64() - started, INT_MAX)));
+                Wh_SetIntValue((std::wstring(prefix_) + L"-attempts").c_str(), attempts);
+                break;
+            }
+            DWORD delay = result == Result::Waiting ? 200 :
+                std::min<DWORD>(60000, 1000u << std::min<unsigned>(failures++, 6));
+            if (WaitForSingleObject(stop_, delay) != WAIT_TIMEOUT) break;
+        }
+        if (SUCCEEDED(co)) CoUninitialize();
+        return 0;
+    }
+public:
+    bool Prepare(Result (*attempt)(HANDLE), PCWSTR prefix) {
+        attempt_ = attempt; prefix_ = prefix;
+        stop_ = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+        begin_ = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+        if (stop_ && begin_) thread_ = CreateThread(nullptr, 0, Entry, this, 0, nullptr);
+        if (!thread_) { Stop(); return false; }
+        return true;
+    }
+    void Begin() { if (begin_) SetEvent(begin_); }
+    void Stop() {
+        if (stop_) SetEvent(stop_);
+        if (thread_) { WaitForSingleObject(thread_, INFINITE); CloseHandle(thread_); thread_ = nullptr; }
+        if (begin_) { CloseHandle(begin_); begin_ = nullptr; }
+        if (stop_) { CloseHandle(stop_); stop_ = nullptr; }
+    }
+};
+inline HWND OwnedTaskbar() {
+    HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr); DWORD process = 0;
+    return taskbar && GetWindowThreadProcessId(taskbar, &process) &&
+        process == GetCurrentProcessId() ? taskbar : nullptr;
+}
+} // namespace StartupSupport
 
 namespace AltTab {
 enum class Location {
@@ -586,13 +805,13 @@ void LoadSettings() {
         loadWindows(L"winAltTabWindows", WindowsToShow::allMonitors);
 }
 
-BOOL Init(HMODULE twinuiPcshellModule) {
+BOOL Collect(std::vector<StartupSupport::SymbolHook>& targetHooks) {
     LoadSettings();
     g_winVersion = GetWindowsVersion();
 
     if (g_winVersion == WinVersion::Win11) {
         // twinui.pcshell.dll
-        WindhawkUtils::SYMBOL_HOOK twinuiPcshellSymbolHooks[] = {
+        StartupSupport::SymbolHook twinuiPcshellSymbolHooks[] = {
             {
                 {LR"(public: virtual long __cdecl CVirtualDesktop::IsViewVisible(struct IApplicationView *,int *))"},
                 &CVirtualDesktop_IsViewVisible_Original,
@@ -651,14 +870,10 @@ BOOL Init(HMODULE twinuiPcshellModule) {
             },
         };
 
-        if (!HookSymbols(twinuiPcshellModule, twinuiPcshellSymbolHooks,
-                         ARRAYSIZE(twinuiPcshellSymbolHooks))) {
-            Wh_Log(L"HookSymbols failed");
-            return FALSE;
-        }
+        StartupSupport::Append(targetHooks, twinuiPcshellSymbolHooks);
     } else if (g_winVersion == WinVersion::Win10) {
         // twinui.pcshell.dll
-        WindhawkUtils::SYMBOL_HOOK twinuiPcshellSymbolHooks[] = {
+        StartupSupport::SymbolHook twinuiPcshellSymbolHooks[] = {
             {
                 {LR"(public: virtual long __cdecl CVirtualDesktop::IsViewVisible(struct IApplicationView *,int *))"},
                 &CVirtualDesktop_IsViewVisible_Original,
@@ -697,11 +912,7 @@ BOOL Init(HMODULE twinuiPcshellModule) {
             },
         };
 
-        if (!HookSymbols(twinuiPcshellModule, twinuiPcshellSymbolHooks,
-                         ARRAYSIZE(twinuiPcshellSymbolHooks))) {
-            Wh_Log(L"HookSymbols failed");
-            return FALSE;
-        }
+        StartupSupport::Append(targetHooks, twinuiPcshellSymbolHooks);
     } else {
         Wh_Log(L"Unsupported Windows version");
         return FALSE;
@@ -812,9 +1023,9 @@ void LoadSettings() {
     Wh_FreeStringSetting(name);
 }
 
-BOOL Init(HMODULE shell) {
+BOOL Collect(std::vector<StartupSupport::SymbolHook>& targetHooks) {
     LoadSettings();
-    WindhawkUtils::SYMBOL_HOOK hooks[] = {
+    StartupSupport::SymbolHook hooks[] = {
         {
             {LR"(public: bool __cdecl ImmersiveMonitorHelper::ConnectToMonitor(struct HWND__ *,struct tagPOINT))"},
             &ConnectOriginal,
@@ -828,7 +1039,8 @@ BOOL Init(HMODULE shell) {
             &AdjustOriginal, AdjustHook,
         },
     };
-    return WindhawkUtils::HookSymbols(shell, hooks, ARRAYSIZE(hooks));
+    StartupSupport::Append(targetHooks, hooks);
+    return TRUE;
 }
 }  // namespace StartMenu
 
@@ -913,24 +1125,23 @@ void LoadSettings() {
     Wh_FreeStringSetting(name);
 }
 
-BOOL Init(HMODULE shell, bool toast, bool center) {
+BOOL Collect(std::vector<StartupSupport::SymbolHook>& targetHooks, bool toast, bool center) {
     LoadSettings();
     if (toast) {
-        WindhawkUtils::SYMBOL_HOOK hooks[] = {
+        StartupSupport::SymbolHook hooks[] = {
             {{LR"(private: long __cdecl CToastCenterExperienceManager::PositionView(void))"},
              &ToastPositionOriginal, ToastPositionHook},
         };
-        if (!WindhawkUtils::HookSymbols(shell, hooks, ARRAYSIZE(hooks))) return FALSE;
+        StartupSupport::Append(targetHooks, hooks);
     }
     if (center) {
-        WindhawkUtils::SYMBOL_HOOK hooks[] = {
+        StartupSupport::SymbolHook hooks[] = {
             {{LR"(private: long __cdecl CActionCenterExperienceManager::GetViewPosition(struct tagRECT &))"},
              &CenterPositionOriginal, CenterPositionHook},
         };
-        if (!WindhawkUtils::HookSymbols(shell, hooks, ARRAYSIZE(hooks))) return FALSE;
+        StartupSupport::Append(targetHooks, hooks);
     }
-    return WindhawkUtils::SetFunctionHook(MonitorFromPoint, MonitorFromPointHook,
-                                           &MonitorFromPointOriginal);
+    return TRUE;
 }
 }  // namespace Notifications
 
@@ -1154,16 +1365,16 @@ void __cdecl HotkeyHook(void* self, WPARAM hotkey, LPARAM details) {
     catch (...) { Wh_Log(L"Win+D monitor operation failed; global action suppressed."); }
 }
 
-BOOL Init() {
+BOOL Collect(std::vector<StartupSupport::SymbolHook>& targetHooks) {
     PCWSTR location = Wh_GetStringSetting(L"showDesktopLocation");
     useForeground = location && wcscmp(location, L"foreground") == 0;
     Wh_FreeStringSetting(location);
-    HMODULE explorer = GetModuleHandleW(nullptr);
-    WindhawkUtils::SYMBOL_HOOK hooks[] = {
+    StartupSupport::SymbolHook hooks[] = {
         {{LR"(protected: void __cdecl CTray::_HandleGlobalHotkey(unsigned __int64,__int64))"},
          &HotkeyOriginal, HotkeyHook},
     };
-    return explorer && WindhawkUtils::HookSymbols(explorer, hooks, ARRAYSIZE(hooks));
+    StartupSupport::Append(targetHooks, hooks);
+    return TRUE;
 }
 
 void Shutdown() {
@@ -1174,44 +1385,53 @@ void Shutdown() {
 }
 }  // namespace ShowDesktop
 
-BOOL Wh_ModInit() {
-    const bool altTabEnabled = Wh_GetIntSetting(L"altTabEnabled") != 0;
-    const bool startMenuEnabled = Wh_GetIntSetting(L"startMenuEnabled") != 0;
-    const bool toastEnabled = Wh_GetIntSetting(L"notificationToastEnabled") != 0;
-    const bool centerEnabled = Wh_GetIntSetting(L"notificationCenterEnabled") != 0;
-    const bool desktopEnabled = Wh_GetIntSetting(L"showDesktopEnabled") != 0;
-    if (desktopEnabled && !ShowDesktop::Init()) {
-        Wh_Log(L"Win+D symbols unavailable; initialization stopped.");
-        return FALSE;
-    }
-    if (!altTabEnabled && !startMenuEnabled && !toastEnabled && !centerEnabled) return TRUE;
-    // Explorer owns this module. Do not add a reference on every settings reload.
+namespace Startup {
+StartupSupport::Worker worker;
+HWND taskbar = nullptr;
+constexpr PCWSTR readyProperty = L"Windhawk.MultiMonitorShell.Ready.v1";
+StartupSupport::Result Attempt(HANDLE stop) {
+    using namespace StartupSupport;
+    const bool alt = Wh_GetIntSetting(L"altTabEnabled") != 0;
+    const bool start = Wh_GetIntSetting(L"startMenuEnabled") != 0;
+    const bool toast = Wh_GetIntSetting(L"notificationToastEnabled") != 0;
+    const bool center = Wh_GetIntSetting(L"notificationCenterEnabled") != 0;
+    const bool desktop = Wh_GetIntSetting(L"showDesktopEnabled") != 0;
+    HWND shellWindow = OwnedTaskbar();
+    if (!shellWindow) return Result::Waiting;
     HMODULE shell = GetModuleHandleW(L"twinui.pcshell.dll");
-    if (!shell) {
-        Wh_Log(L"twinui.pcshell.dll is not loaded; initialization stopped.");
-        return FALSE;
+    if ((alt || start || toast || center) && !shell) return Result::Waiting;
+    std::vector<SymbolHook> explorerHooks, shellHooks;
+    if (desktop && !ShowDesktop::Collect(explorerHooks)) return Result::Retry;
+    if (alt && !AltTab::Collect(shellHooks)) return Result::Retry;
+    if (start && !StartMenu::Collect(shellHooks)) return Result::Retry;
+    if ((toast || center) && !Notifications::Collect(shellHooks, toast, center)) return Result::Retry;
+    if (!Resolve(GetModuleHandleW(nullptr), L"startup-symbols-explorer-v1", explorerHooks, false, stop) ||
+        !Resolve(shell, L"startup-symbols-twinui-v1", shellHooks, false, stop)) return Result::Retry;
+    std::vector<SymbolHook> hooks = std::move(explorerHooks);
+    hooks.insert(hooks.end(), std::make_move_iterator(shellHooks.begin()), std::make_move_iterator(shellHooks.end()));
+    if (toast || center) {
+        hooks.emplace_back(std::initializer_list<std::wstring_view>{},
+                           &Notifications::MonitorFromPointOriginal, Notifications::MonitorFromPointHook);
+        hooks.back().address = reinterpret_cast<void*>(MonitorFromPoint);
     }
-    if (altTabEnabled && !AltTab::Init(shell)) {
-        Wh_Log(L"Alt+Tab symbols unavailable; initialization stopped.");
-        return FALSE;
-    }
-    if (startMenuEnabled && !StartMenu::Init(shell)) {
-        Wh_Log(L"Start menu symbols unavailable; initialization stopped.");
-        return FALSE;
-    }
-    if ((toastEnabled || centerEnabled) && !Notifications::Init(shell, toastEnabled, centerEnabled)) {
-        Wh_Log(L"Notification symbols unavailable; initialization stopped.");
-        return FALSE;
-    }
-    return TRUE;
+    if (!Install(hooks, stop)) return Result::Retry;
+    taskbar = shellWindow;
+    SetPropW(taskbar, readyProperty, reinterpret_cast<HANDLE>(1));
+    return Result::Ready;
 }
+} // namespace Startup
 
+BOOL Wh_ModInit() {
+    return Startup::worker.Prepare(Startup::Attempt, L"shell-startup");
+}
+void Wh_ModAfterInit() { Startup::worker.Begin(); }
 void Wh_ModBeforeUninit() {
+    Startup::worker.Stop();
+    if (Startup::taskbar) RemovePropW(Startup::taskbar, Startup::readyProperty);
+    Startup::taskbar = nullptr;
     ShowDesktop::Shutdown();
 }
-
 BOOL Wh_ModSettingsChanged(BOOL* reload) {
-    // Windhawk removes/reinstalls hooks, keeping settings immutable while in use.
     *reload = TRUE;
     return TRUE;
 }
