@@ -2,7 +2,7 @@
 
 把 Alt+Tab、开始菜单、通知横幅、Win+N 通知中心和 Win+D 单屏显示桌面整合进一个独立 Windhawk 模组。
 
-模组 ID：`multi-monitor-shell` · 版本：`0.3.1` · 目标平台：Windows 11 x64
+模组 ID：`multi-monitor-shell` · 版本：`0.3.3` · 目标平台：Windows 11 x64
 
 它仍由 Windhawk 管理，可以单独安装、配置、启停和继续开发。
 
@@ -17,7 +17,7 @@
 | 开始菜单 | 鼠标所在屏幕 | 保留 Windows 原生菜单内容 |
 | 通知横幅 | 鼠标所在屏幕 | 保留 Windows 原生通知内容与动画 |
 | Win+N 通知中心 | 鼠标所在屏幕 | 保留 Windows 原生通知列表与日历 |
-| Win+D 显示桌面 | 鼠标所在屏幕 | 最小化本屏应用窗口，再按一次恢复本次最小化的窗口 |
+| Win+D 显示桌面 | 鼠标所在屏幕 | 当前虚拟桌面有可收起的窗口时收起它们，桌面空出后再按只恢复这块屏幕最近收起的一批 |
 
 Alt+Tab 默认值保留了整合时原模组的现有配置。位置和窗口范围可以分别调整，例如将 Alt+Tab 的窗口范围改为“所有屏幕”。
 
@@ -36,6 +36,10 @@ Alt+Tab 默认值保留了整合时原模组的现有配置。位置和窗口范
 该功能只在按键时枚举窗口，没有后台轮询、计时器或额外常驻线程。只在内存中保存待恢复窗口的标识和状态；窗口关闭、移屏或被手动恢复后会在后续操作中清理。关闭或重载模组时尝试恢复仍由它管理的窗口。
 
 0.3.1 修复开机时任务栏或系统模块尚未就绪导致的初始化失败：后台等待依赖并自动重试，就绪后启动线程退出。同一系统模块的符号统一解析和缓存，避免各功能相互覆盖缓存；缓存按 PE/PDB 标识和符号列表校验，优先读取本地 PDB，不保存失败查询。
+
+0.3.2 同步 Alt+Tab per monitor 1.2.1 的 Windows 11 更新兼容修复：在打开切换器时传入鼠标所在屏幕的原生显示器对象，由系统计算尺寸、位置与缩放。移除旧的窗口坐标钩子；查询失败时保留系统原生显示器。现有设置、窗口过滤、启动重试及其他功能保留。
+
+0.3.3 将 Win+D 的恢复记录按虚拟桌面和显示器分别保存。收起 A 后打开 B，下一次 Win+D 收起 B，再按一次只恢复 B。
 
 ## 安装
 
@@ -89,6 +93,8 @@ LICENSE                    GPL-3.0 许可证全文
 
 ## 验证范围
 
+0.3.2 已通过严格编译、43 组隔离回归和当前系统的 13 个必要符号检查。2026-11-16 本机更新前复现了鼠标位于副屏但 Alt+Tab 仍出现在主屏的问题；更新后通过实际 Alt+Tab 按键与原生窗口位置检查，确认切换器分别在鼠标所在的主屏、副屏打开。当前 Explorer 已加载新 DLL、就绪标记有效，设置保持不变；未重启 Explorer。详细环境和验收边界见验证记录。
+
 0.3.1 已通过严格编译、原有 39 组隔离测试以及启动和缓存专项回归，并确认当前 Explorer 中的功能钩子就绪，完整保存 17 项符号缓存记录。整机重启后的自动加载仍待验证，详见 [VALIDATION.md](VALIDATION.md)。
 
 0.3.0 已通过严格编译、39 组隔离测试和真实双屏测试窗口检查，并确认当前系统所需的 14 个符号全部存在。完整结果及实际安装验收状态见 [VALIDATION.md](VALIDATION.md)。
@@ -107,7 +113,7 @@ Windhawk 显示“已启用”不代表功能已经就绪。0.3.1 会在后台�
 
 ## 来源与许可
 
-基于 L3r0y 的 [Alt+Tab per monitor 1.2](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/alt-tab-per-monitor.wh.cpp) 和 m417z 的 [Start menu open location 1.0](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/start-menu-open-location.wh.cpp)。
+基于 L3r0y 的 [Alt+Tab per monitor 1.2.1](https://github.com/ramensoftware/windhawk-mods/blob/252ab7ccd45d327de7be502a255e1c9b126828df/mods/alt-tab-per-monitor.wh.cpp)（含 m417z 的选屏兼容修复）和 m417z 的 [Start menu open location 1.0](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/start-menu-open-location.wh.cpp)。
 
 通知横幅定位入口参考 m417z 的 [Customize Windows notifications placement 1.2.4](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/notifications-placement.wh.cpp)；Win+N 路由依据本机系统符号与调用路径实现。
 

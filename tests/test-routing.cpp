@@ -1,6 +1,7 @@
 // Tests include the production source and replace only OS input/monitor queries.
 // No windows are opened, keystrokes sent, or hooks installed in Explorer.
 #include <windhawk_utils.h>
+#include <servprov.h>
 #include <winrt/windows.foundation.collections.h>
 #include <atomic>
 #include <functional>
@@ -11,6 +12,7 @@
 #include <thread>
 
 namespace Fixture {
+HRESULT WINAPI CreateShell(REFCLSID, IUnknown*, DWORD, REFIID, void**);
 HMONITOR primary = reinterpret_cast<HMONITOR>(1);
 HMONITOR secondary = reinterpret_cast<HMONITOR>(2);
 POINT cursor{-900, 100};
@@ -70,7 +72,9 @@ HRESULT WINAPI Show(void*, int, int) { return onShow ? onShow() : E_UNEXPECTED; 
 #define EnumDisplayMonitors Fixture::Enumerate
 #define EnumDisplayDevicesW Fixture::Devices
 #define GetAsyncKeyState Fixture::Key
+#define CoCreateInstance Fixture::CreateShell
 #include "../multi-monitor-shell.wh.cpp"
+#undef CoCreateInstance
 #undef GetCursorPos
 #undef MonitorFromPoint
 #undef MonitorFromWindow
@@ -78,6 +82,73 @@ HRESULT WINAPI Show(void*, int, int) { return onShow ? onShow() : E_UNEXPECTED; 
 #undef EnumDisplayMonitors
 #undef EnumDisplayDevicesW
 #undef GetAsyncKeyState
+
+namespace Fixture {
+int shellCreates = 0, comFailure = 0;
+HMONITOR requestedMonitor = nullptr;
+struct MonitorObject : IUnknown {
+    ULONG refs = 0;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** value) override {
+        *value = nullptr; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override { assert(refs); return --refs; }
+} monitorObject;
+struct MonitorManager : AltTab::IImmersiveMonitorManager {
+    ULONG refs = 0;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** value) override {
+        *value = nullptr; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override { assert(refs); return --refs; }
+    HRESULT STDMETHODCALLTYPE GetCount(UINT*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetConnectedCount(UINT*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetAt(UINT, IUnknown**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetFromHandle(HMONITOR handle, IUnknown** value) override {
+        requestedMonitor = handle;
+        *value = nullptr;
+        if (comFailure == 3) return E_FAIL;
+        monitorObject.AddRef();
+        *value = &monitorObject;
+        return S_OK;
+    }
+} monitorManager;
+struct ShellProvider : IServiceProvider {
+    ULONG refs = 0;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** value) override {
+        *value = nullptr; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override { assert(refs); return --refs; }
+    HRESULT STDMETHODCALLTYPE QueryService(REFGUID service, REFIID iid, void** value) override {
+        assert(service == AltTab::SID_IImmersiveMonitorService);
+        assert(iid == AltTab::IID_IImmersiveMonitorManager);
+        *value = nullptr;
+        if (comFailure == 2) return E_FAIL;
+        monitorManager.AddRef();
+        *value = static_cast<AltTab::IImmersiveMonitorManager*>(&monitorManager);
+        return S_OK;
+    }
+} shellProvider;
+HRESULT WINAPI CreateShell(REFCLSID clsid, IUnknown* outer, DWORD context, REFIID iid, void** value) {
+    ++shellCreates;
+    assert(clsid == AltTab::CLSID_ImmersiveShell && !outer && context == CLSCTX_LOCAL_SERVER);
+    assert(iid == __uuidof(IServiceProvider));
+    *value = nullptr;
+    if (comFailure == 1) return E_FAIL;
+    shellProvider.AddRef();
+    *value = static_cast<IServiceProvider*>(&shellProvider);
+    return S_OK;
+}
+void* shownMonitor = nullptr;
+HRESULT WINAPI AltShow(void* self, void* monitor, int flags, void* view) {
+    assert(self == reinterpret_cast<void*>(0x1234));
+    assert(flags == 7 && view == reinterpret_cast<void*>(0x5678));
+    shownMonitor = monitor;
+    if (monitor == static_cast<IUnknown*>(&monitorObject)) assert(monitorObject.refs == 1);
+    return S_FALSE;
+}
+}
 
 int groups = 0;
 void Pass(const char* text) { ++groups; std::printf("PASS: %s\n", text); }
@@ -279,6 +350,63 @@ void TestAltTab() {
     assert(Wh_ModSettingsChanged(&reload) && reload);
     Pass("null view is rejected and settings request a safe mod reload");
 }
+
+void TestAltTabShowMonitor() {
+    using namespace Fixture;
+    Reset();
+    AltTab::g_settings = {AltTab::Location::cursor, AltTab::WindowsToShow::cursorMonitor,
+                         AltTab::Location::primary, AltTab::WindowsToShow::allMonitors};
+    AltTab::XamlAltTabViewHost_Show_Original = AltShow;
+    void* nativeMonitor = reinterpret_cast<void*>(0x9999);
+    auto show = [&] {
+        shownMonitor = nullptr;
+        assert(AltTab::XamlAltTabViewHost_Show_Hook(reinterpret_cast<void*>(0x1234),
+            nativeMonitor, 7, reinterpret_cast<void*>(0x5678)) == S_FALSE);
+        assert(!monitorObject.refs && !monitorManager.refs && !shellProvider.refs);
+    };
+    for (int x : {-900, 100, -900, -900}) {
+        cursor = {x, 100};
+        show();
+        assert(shownMonitor == static_cast<IUnknown*>(&monitorObject));
+        assert(requestedMonitor == (x < 0 ? secondary : primary));
+    }
+    Pass("XAML Show receives the cursor monitor on repeated primary/secondary opens; arguments, HRESULT and COM lifetime preserved");
+
+    winPressed = true;
+    int createsBefore = shellCreates;
+    show();
+    assert(shownMonitor == nativeMonitor && shellCreates == createsBefore);
+    AltTab::g_settings.winAltTabLocation = AltTab::Location::cursor;
+    show();
+    assert(shownMonitor == static_cast<IUnknown*>(&monitorObject) && requestedMonitor == secondary);
+    winPressed = false;
+    AltTab::g_settings.altTabLocation = AltTab::Location::primary;
+    createsBefore = shellCreates;
+    show();
+    assert(shownMonitor == nativeMonitor && shellCreates == createsBefore);
+    Pass("XAML Alt+Tab and Win+Alt+Tab settings stay independent; primary mode preserves native monitor");
+
+    AltTab::g_settings.altTabLocation = AltTab::Location::cursor;
+    cursorOk = false;
+    createsBefore = shellCreates;
+    show();
+    assert(shownMonitor == nativeMonitor && shellCreates == createsBefore);
+    cursorOk = true; monitorOk = false;
+    show();
+    assert(shownMonitor == nativeMonitor && shellCreates == createsBefore);
+    monitorOk = true;
+    Pass("XAML cursor/monitor query failure preserves native routing without creating COM objects");
+
+    for (int stage : {1, 2, 3}) {
+        comFailure = stage;
+        show();
+        assert(shownMonitor == nativeMonitor);
+    }
+    comFailure = 0;
+    show();
+    assert(shownMonitor == static_cast<IUnknown*>(&monitorObject));
+    Pass("XAML shell/service/disconnected-monitor failures fall back and recover without leaking references");
+}
 void TestNotifications() {
     using namespace Fixture;
     namespace N = Notifications;
@@ -359,6 +487,7 @@ void TestNotifications() {
 int main() {
     TestStart();
     TestAltTab();
+    TestAltTabShowMonitor();
     TestNotifications();
     std::printf("PASS: %d routing/regression groups. Explorer was not touched.\n", groups);
 }

@@ -29,7 +29,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc != 3) return 2;
     std::ifstream input{std::filesystem::path(argv[2])};
     for (std::string line; std::getline(input, line);) if (!line.empty()) missing.insert(line);
-    if (missing.size() != 14) return 3;
+    if (missing.size() != 13) return 3;
     wchar_t system[MAX_PATH]{};
     if (!GetSystemDirectoryW(system, MAX_PATH)) return 4;
     auto dll = std::filesystem::path(system) / L"twinui.pcshell.dll";
@@ -59,6 +59,6 @@ int wmain(int argc, wchar_t** argv) {
     for (auto& name : missing) std::printf("MISSING: %s\n", name.c_str());
     SymCleanup(process);
     if (!missing.empty()) return 1;
-    std::puts("PASS: all 14 required Win11 symbols match in their expected modules; no hooks were installed.");
+    std::puts("PASS: all 13 required Win11 symbols match in their expected modules; no hooks were installed.");
     return 0;
 }

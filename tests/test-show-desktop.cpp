@@ -12,11 +12,26 @@ struct State {
     bool markOk = true, showOk = true;
     UINT restore = SW_SHOWNOACTIVATE;
     int lastCommand = -1;
+    BYTE desktop = 1;
 };
 std::map<HWND, State> windows;
 HMONITOR a = reinterpret_cast<HMONITOR>(1), b = reinterpret_cast<HMONITOR>(2);
 HWND W(int id) { return reinterpret_cast<HWND>(static_cast<INT_PTR>(id)); }
-ULONGLONG ticks = 10000;
+struct TestDesktop {
+    DesktopId id{1};
+    bool active = true;
+    bool IsActive() const { return active; }
+    bool WindowId(HWND hwnd, DesktopId& result) const {
+        result = {windows.at(hwnd).desktop};
+        return windows.at(hwnd).alive;
+    }
+    bool Contains(HWND hwnd) const {
+        DesktopId actual{};
+        return WindowId(hwnd, actual) && actual == id;
+    }
+} current;
+void ToggleMonitor(HMONITOR monitor) { ShowDesktop::ToggleMonitor(monitor, current); }
+void Shutdown() { ShowDesktop::Shutdown(current); }
 bool collectOk = true, defer = false;
 int calls = 0, focusCalls = 0, originalCalls = 0;
 void* originalSelf = nullptr;
@@ -52,19 +67,18 @@ BOOL WINAPI Show(HWND hwnd, int command) {
 }
 HWND WINAPI Foreground() { return W(1); }
 BOOL WINAPI Focus(HWND) { ++focusCalls; return TRUE; }
-ULONGLONG WINAPI Now() { return ticks; }
 void __cdecl Original(void* self, WPARAM key, LPARAM details) {
     ++originalCalls; originalSelf = self; originalKey = key; originalDetails = details;
 }
 void Reset() {
     batches.clear(); unloading = false;
-    windows.clear(); ticks = 10000; calls = focusCalls = 0;
+    windows.clear(); current = {}; calls = focusCalls = 0;
     collectOk = true; defer = false;
     windows.emplace(W(1), State{a});
     windows.emplace(W(2), State{a, false, true, false, true, true, SW_SHOWMAXIMIZED});
     windows.emplace(W(3), State{a, true});
     windows.emplace(W(4), State{b});
-    api = {Collect, Mark, Owns, Forget, Monitor, Iconic, Show, Foreground, Focus, Now};
+    api = {Collect, Mark, Owns, Forget, Monitor, Iconic, Show, Foreground, Focus};
 }
 int groups = 0;
 void Pass(const char* message) { ++groups; std::printf("PASS: %s\n", message); }
@@ -85,17 +99,53 @@ void Run() {
     Pass("independent restore batches across monitors");
 
     Reset(); defer = true; ToggleMonitor(a); ToggleMonitor(a);
-    assert(calls == 4 && batches.empty());
-    assert(windows.at(W(1)).lastCommand == SW_SHOWNOACTIVATE);
-    Pass("rapid second press queues restore after pending minimize");
+    assert(calls == 4 && batches.size() == 1 && !focusCalls);
+    assert(windows.at(W(1)).lastCommand == SW_MINIMIZE);
+    windows.at(W(1)).minimized = windows.at(W(2)).minimized = true;
+    defer = false; ToggleMonitor(a);
+    assert(!windows.at(W(1)).minimized && !windows.at(W(2)).minimized);
+    Pass("rapid presses keep showing desktop while windows are still visible");
 
-    Reset(); ToggleMonitor(a); ticks += 2000;
+    Reset(); ToggleMonitor(a);
     windows.at(W(1)).minimized = false;
-    windows.at(W(1)).lastCommand = -1;
     ToggleMonitor(a);
-    assert(windows.at(W(1)).lastCommand == -1 && !windows.at(W(1)).marked);
-    assert(!windows.at(W(2)).minimized && batches.empty());
-    Pass("manually restored window is left alone");
+    assert(windows.at(W(1)).minimized && windows.at(W(2)).minimized && !focusCalls);
+    ToggleMonitor(a);
+    assert(!windows.at(W(1)).minimized && windows.at(W(2)).minimized);
+    Pass("a manually reopened window starts a fresh batch even immediately");
+
+    Reset(); ToggleMonitor(a);
+    windows.emplace(W(5), State{a});
+    ToggleMonitor(a);
+    assert(windows.at(W(1)).minimized && windows.at(W(2)).minimized &&
+           windows.at(W(5)).minimized && !focusCalls);
+    ToggleMonitor(a);
+    assert(windows.at(W(1)).minimized && windows.at(W(2)).minimized &&
+           !windows.at(W(5)).minimized && !windows.at(W(4)).minimized);
+    Pass("A hidden then B opened: hide B first, restore only B on the next press");
+
+    Reset(); ToggleMonitor(a); ToggleMonitor(b);
+    current.id = {2}; calls = focusCalls = 0; ToggleMonitor(a);
+    assert(!calls && !focusCalls && batches.size() == 2);
+    windows.emplace(W(5), State{a}).first->second.desktop = 2;
+    windows.emplace(W(6), State{b}).first->second.desktop = 2;
+    ToggleMonitor(a); ToggleMonitor(b);
+    assert(windows.at(W(5)).minimized && windows.at(W(6)).minimized && batches.size() == 4);
+    current.id = {1}; ToggleMonitor(b);
+    assert(!windows.at(W(4)).minimized && windows.at(W(1)).minimized &&
+           windows.at(W(5)).minimized && windows.at(W(6)).minimized);
+    current.id = {2}; ToggleMonitor(a);
+    assert(!windows.at(W(5)).minimized && windows.at(W(6)).minimized && windows.at(W(1)).minimized);
+    current.id = {1}; ToggleMonitor(a);
+    assert(!windows.at(W(1)).minimized && !windows.at(W(2)).minimized && windows.at(W(6)).minimized);
+    Pass("two desktops times two monitors keep four independent restore batches");
+
+    Reset(); ToggleMonitor(a);
+    windows.at(W(1)).desktop = 2;
+    ToggleMonitor(a);
+    assert(windows.at(W(1)).minimized && !windows.at(W(1)).marked && !focusCalls);
+    assert(!windows.at(W(2)).minimized);
+    Pass("a window moved to another desktop is never restored by its old desktop");
 
     Reset(); ToggleMonitor(a); windows.at(W(1)).alive = false;
     windows.at(W(2)).monitor = b; calls = 0; ToggleMonitor(a);
@@ -117,9 +167,18 @@ void Run() {
     assert(calls == 0 && batches.empty());
     Pass("enumeration and target lookup failures make no global changes");
 
-    Reset(); defer = true; ToggleMonitor(a); ticks += 2000; calls = 0; Prune();
-    assert(batches.empty() && calls == 0 && !windows.at(W(1)).marked);
-    Pass("expired unprocessed minimize records are released");
+    Reset(); ToggleMonitor(a);
+    collectOk = false; current.id = {1}; calls = 0; ToggleMonitor(a);
+    collectOk = true; current.id = {}; ToggleMonitor(a);
+    current.id = {1}; current.active = false; ToggleMonitor(a);
+    assert(calls == 0 && windows.at(W(1)).minimized && batches.size() == 1);
+    current.active = true; ToggleMonitor(a);
+    assert(!windows.at(W(1)).minimized);
+    Pass("a failed enumeration or unknown desktop preserves the pending restore");
+
+    Reset(); ToggleMonitor(a); current.id = {2}; Shutdown();
+    assert(windows.at(W(1)).minimized && !windows.at(W(1)).marked && !focusCalls);
+    Pass("unloading releases inactive desktop markers without activating its windows");
 
     Reset(); ToggleMonitor(a); ToggleMonitor(b); Shutdown();
     assert(batches.empty() && windows.at(W(3)).minimized);
@@ -207,6 +266,44 @@ int Run() {
     ok &= restoredOk;
     std::printf("Native second press: restored=%d normalIconic=%d maxZoomed=%d preIconic=%d otherIconic=%d\n",
                 restoredOk, IsIconic(normal), IsZoomed(maximized), IsIconic(minimized), IsIconic(other));
+    ShowDesktop::ToggleMonitor(monitors[0]); Pump();
+    HWND fresh = Create(monitors[0]); Pump();
+    ShowDesktop::ToggleMonitor(monitors[0]); Pump();
+    bool freshHidden = IsIconic(fresh) && IsIconic(normal) && IsIconic(maximized) && IsIconic(other);
+    ShowDesktop::ToggleMonitor(monitors[0]); Pump();
+    bool freshRestored = !IsIconic(fresh) && IsIconic(normal) && IsIconic(maximized) && IsIconic(other);
+    ok &= freshHidden && freshRestored;
+    std::printf("Native A then B: fresh hidden=%d only fresh restored=%d\n", freshHidden, freshRestored);
+
+    // If a second desktop exists, move only our own fixture there. Neither
+    // the user's current desktop nor their windows need to be switched.
+    ShowDesktop::Desktop desktop;
+    constexpr auto key = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops";
+    DWORD bytes = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, key, L"VirtualDesktopIDs", RRF_RT_REG_BINARY,
+                     nullptr, nullptr, &bytes) == ERROR_SUCCESS && bytes >= 2 * sizeof(GUID)) {
+        std::vector<GUID> ids(bytes / sizeof(GUID));
+        assert(bytes % sizeof(GUID) == 0 && desktop.manager);
+        assert(RegGetValueW(HKEY_CURRENT_USER, key, L"VirtualDesktopIDs", RRF_RT_REG_BINARY,
+                            nullptr, ids.data(), &bytes) == ERROR_SUCCESS);
+        const auto secondary = std::find_if(ids.begin(), ids.end(), [&](const GUID& id) {
+            return memcmp(&id, desktop.id.data(), sizeof(id)) != 0;
+        });
+        assert(secondary != ids.end());
+        ShowDesktop::ToggleMonitor(monitors[0]); Pump();
+        assert(IsIconic(fresh));
+        const HRESULT moved = desktop.manager->MoveWindowToDesktop(fresh, *secondary); Pump();
+        ShowDesktop::DesktopId actual{};
+        bool movedOk = SUCCEEDED(moved) && desktop.WindowId(fresh, actual) &&
+                       !memcmp(actual.data(), &*secondary, sizeof(GUID));
+        ShowDesktop::ToggleMonitor(monitors[0]); Pump();
+        bool isolated = movedOk && IsIconic(fresh) && !GetPropW(fresh, ShowDesktop::kProperty) &&
+                        desktop.IsActive() && IsIconic(other);
+        ok &= isolated;
+        std::printf("Native virtual desktops: moved=%d inactive window stayed minimized=%d\n", movedOk, isolated);
+    } else {
+        std::puts("SKIP: native cross-desktop move requires a second virtual desktop.");
+    }
     ShowDesktop::Shutdown(); Pump();
     bool unloadedOk = !IsIconic(other) && IsIconic(minimized) && ShowDesktop::batches.empty();
     ok &= unloadedOk;

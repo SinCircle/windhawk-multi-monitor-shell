@@ -4,7 +4,7 @@
 // @name:zh-CN      多屏随行：Alt+Tab、开始菜单、通知与桌面
 // @description     Per-monitor Alt+Tab, Start, notifications, and Win+D show desktop.
 // @description:zh-CN 让 Alt+Tab、开始菜单与通知跟随鼠标屏幕，Win+D 仅最小化或恢复当前屏幕的窗口。
-// @version         0.3.1
+// @version         0.3.3
 // @author          SinCircle; Local integration; L3r0y, m417z and easyatm (upstream)
 // @include         explorer.exe
 // @architecture    amd64
@@ -14,7 +14,8 @@
 
 // Integration and changes: 2026-10-13. This combined work is GPL-3.0-only.
 // Start routing is adapted from m417z's start-menu-open-location v1.0 (GPL-3.0).
-// Alt+Tab is adapted from L3r0y's alt-tab-per-monitor v1.2 (MIT).
+// Alt+Tab is adapted from L3r0y's alt-tab-per-monitor v1.2.1 (MIT),
+// including m417z's Windows 11 monitor-routing compatibility fix (252ab7c).
 // Upstream: https://github.com/ramensoftware/windhawk-mods/tree/main/mods
 //
 // MIT notice for the Alt+Tab portions and Win+D upstream reference:
@@ -46,7 +47,7 @@
 - Win+Alt+Tab 默认在主屏显示所有屏幕的窗口。
 - 开始菜单默认跟随鼠标，也可以指定主屏或固定显示器。
 - 通知横幅和 Win+N 通知中心默认跟随鼠标，保留系统原生布局。
-- Win+D 仅最小化鼠标所在屏幕的应用窗口，再按一次恢复这一批窗口。
+- Win+D 收起当前虚拟桌面上鼠标所在屏幕的窗口。已有窗口可收起时开始新的一批，桌面空出后再按只恢复最近一批。
 - 五项功能可单独开关；保存设置会重新加载本模组。
 
 开始菜单使用 Windows 原生布局，不修改固定应用、账户或搜索内容。
@@ -135,6 +136,9 @@
 // ==/WindhawkModSettings==
 
 #include <windhawk_utils.h>
+#include <servprov.h>
+#include <shobjidl.h>
+#include <array>
 #include <atomic>
 #include <functional>
 #include <string>
@@ -454,20 +458,27 @@ bool IsWinKeyPressed() {
     return GetAsyncKeyState(VK_LWIN) < 0 || GetAsyncKeyState(VK_RWIN) < 0;
 }
 
-bool HandleAltTabWindow(RECT* rect) {
+HMONITOR GetAltTabTargetMonitor() {
     auto location = IsWinKeyPressed() ? g_settings.winAltTabLocation
                                       : g_settings.altTabLocation;
 
     if (location == Location::primary) {
-        return false;
+        return nullptr;
     }
 
     POINT pt;
     if (!GetCursorPos(&pt)) {
-        return false;
+        return nullptr;
     }
 
-    auto hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    return MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+}
+
+bool HandleAltTabWindow(RECT* rect) {
+    HMONITOR hMon = GetAltTabTargetMonitor();
+    if (!hMon) {
+        return false;
+    }
 
     MONITORINFO monInfo;
     monInfo.cbSize = sizeof(MONITORINFO);
@@ -569,21 +580,88 @@ HRESULT WINAPI CVirtualDesktop_IsViewVisible_Hook(void* pThis,
     return ret;
 }
 
+// {C2F03A33-21F5-47FA-B4BB-156362A2F239}
+const CLSID CLSID_ImmersiveShell = {
+    0xC2F03A33,
+    0x21F5,
+    0x47FA,
+    {0xB4, 0xBB, 0x15, 0x63, 0x62, 0xA2, 0xF2, 0x39},
+};
+
+// {47094E3A-0CF2-430F-806F-CF9E4F0F12DD}
+const GUID SID_IImmersiveMonitorService = {
+    0x47094E3A,
+    0x0CF2,
+    0x430F,
+    {0x80, 0x6F, 0xCF, 0x9E, 0x4F, 0x0F, 0x12, 0xDD},
+};
+
+// {4D4C1E64-E410-4FAA-BAFA-59CA069BFEC2}
+const IID IID_IImmersiveMonitorManager = {
+    0x4D4C1E64,
+    0xE410,
+    0x4FAA,
+    {0xBA, 0xFA, 0x59, 0xCA, 0x06, 0x9B, 0xFE, 0xC2},
+};
+
+// The returned monitors are IImmersiveMonitor objects.
+struct IImmersiveMonitorManager : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetCount(UINT* count) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetConnectedCount(UINT* count) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetAt(UINT index, IUnknown** monitor) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetFromHandle(HMONITOR monitorHandle,
+                                                    IUnknown** monitor) = 0;
+};
+
+winrt::com_ptr<IUnknown> GetImmersiveMonitorFromHandle(HMONITOR monitorHandle) {
+    winrt::com_ptr<IServiceProvider> serviceProvider;
+    HRESULT hr =
+        CoCreateInstance(CLSID_ImmersiveShell, nullptr, CLSCTX_LOCAL_SERVER,
+                         IID_PPV_ARGS(serviceProvider.put()));
+    if (FAILED(hr)) {
+        Wh_Log(L"CoCreateInstance failed: 0x%08X", hr);
+        return nullptr;
+    }
+
+    winrt::com_ptr<IImmersiveMonitorManager> monitorManager;
+    hr = serviceProvider->QueryService(SID_IImmersiveMonitorService,
+                                       IID_IImmersiveMonitorManager,
+                                       monitorManager.put_void());
+    if (FAILED(hr)) {
+        Wh_Log(L"QueryService failed: 0x%08X", hr);
+        return nullptr;
+    }
+
+    winrt::com_ptr<IUnknown> monitor;
+    hr = monitorManager->GetFromHandle(monitorHandle, monitor.put());
+    if (FAILED(hr)) {
+        Wh_Log(L"GetFromHandle failed: 0x%08X", hr);
+        return nullptr;
+    }
+
+    return monitor;
+}
+
 using XamlAltTabViewHost_Show_t = HRESULT(WINAPI*)(void* pThis,
-                                                   void* param1,
-                                                   int param2,
-                                                   void* param3);
+                                                   void* monitor,
+                                                   int flags,
+                                                   void* applicationView);
 XamlAltTabViewHost_Show_t XamlAltTabViewHost_Show_Original;
 HRESULT WINAPI XamlAltTabViewHost_Show_Hook(void* pThis,
-                                            void* param1,
-                                            int param2,
-                                            void* param3) {
+                                            void* monitor,
+                                            int flags,
+                                            void* applicationView) {
     Wh_Log(L">");
-    g_threadIdForAltTabShowWindow = GetCurrentThreadId();
-    HRESULT ret =
-        XamlAltTabViewHost_Show_Original(pThis, param1, param2, param3);
-    g_threadIdForAltTabShowWindow = 0;
-    return ret;
+
+    // The switcher is placed and sized for the monitor passed to Show.
+    winrt::com_ptr<IUnknown> targetMonitor;
+    if (HMONITOR monitorHandle = GetAltTabTargetMonitor()) {
+        targetMonitor = GetImmersiveMonitorFromHandle(monitorHandle);
+    }
+
+    return XamlAltTabViewHost_Show_Original(
+        pThis, targetMonitor ? targetMonitor.get() : monitor, flags,
+        applicationView);
 }
 
 using CAltTabViewHost_Show_t = HRESULT(WINAPI*)(void* pThis,
@@ -599,36 +677,6 @@ HRESULT WINAPI CAltTabViewHost_Show_Hook(void* pThis,
     g_threadIdForAltTabShowWindow = GetCurrentThreadId();
     HRESULT ret = CAltTabViewHost_Show_Original(pThis, param1, param2, param3);
     g_threadIdForAltTabShowWindow = 0;
-    return ret;
-}
-
-using ITaskGroupWindowInformation_Position_t =
-    HRESULT(WINAPI*)(void* pThis, winrt::Windows::Foundation::Rect* rect);
-ITaskGroupWindowInformation_Position_t
-    ITaskGroupWindowInformation_Position_Original;
-HRESULT WINAPI ITaskGroupWindowInformation_Position_Hook(
-    void* pThis,
-    winrt::Windows::Foundation::Rect* rect) {
-    if (g_threadIdForAltTabShowWindow != GetCurrentThreadId()) {
-        return ITaskGroupWindowInformation_Position_Original(pThis, rect);
-    }
-    g_threadIdForAltTabShowWindow = 0;
-
-    RECT newRectNative;
-    if (!HandleAltTabWindow(&newRectNative)) {
-        return ITaskGroupWindowInformation_Position_Original(pThis, rect);
-    }
-
-    winrt::Windows::Foundation::Rect newRect{
-        static_cast<float>(newRectNative.left),
-        static_cast<float>(newRectNative.top),
-        static_cast<float>(newRectNative.right - newRectNative.left),
-        static_cast<float>(newRectNative.bottom - newRectNative.top),
-    };
-
-    HRESULT ret =
-        ITaskGroupWindowInformation_Position_Original(pThis, &newRect);
-
     return ret;
 }
 
@@ -837,11 +885,6 @@ BOOL Collect(std::vector<StartupSupport::SymbolHook>& targetHooks) {
                 {LR"(public: virtual long __cdecl XamlAltTabViewHost::Show(struct IImmersiveMonitor *,enum ALT_TAB_VIEW_FLAGS,struct IApplicationView *))"},
                 &XamlAltTabViewHost_Show_Original,
                 XamlAltTabViewHost_Show_Hook,
-            },
-            {
-                {LR"(public: __cdecl winrt::impl::consume_Windows_Internal_Shell_TaskGroups_ITaskGroupWindowInformation<struct winrt::Windows::Internal::Shell::TaskGroups::ITaskGroupWindowInformation>::Position(struct winrt::Windows::Foundation::Rect const &)const )"},
-                &ITaskGroupWindowInformation_Position_Original,
-                ITaskGroupWindowInformation_Position_Hook,
             },
             {
                 {LR"(long __cdecl XamlAltTabViewHost_CreateInstance(struct XamlViewHostInitializeArgs const &,struct _GUID const &,void * *))"},
@@ -1154,7 +1197,6 @@ using Hotkey_t = void(__cdecl*)(void*, WPARAM, LPARAM);
 Hotkey_t HotkeyOriginal;
 constexpr WPARAM kWinD = 0x201;
 constexpr PCWSTR kProperty = L"Windhawk.MultiMonitorShell.ShowDesktop";
-constexpr ULONGLONG kPendingMilliseconds = 1000;
 bool useForeground = false;
 bool unloading = false;
 std::mutex mutex;
@@ -1170,10 +1212,54 @@ struct Window {
 struct Batch {
     HMONITOR monitor = nullptr;
     HWND foreground = nullptr;
-    ULONGLONG requestedAt = 0;
     std::vector<Window> windows;
 };
-std::map<HMONITOR, Batch> batches;
+using DesktopId = std::array<BYTE, sizeof(GUID)>;
+using Scope = std::pair<DesktopId, HMONITOR>;
+std::map<Scope, Batch> batches;
+
+struct Desktop {
+    DesktopId id{};
+    HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    winrt::com_ptr<IVirtualDesktopManager> manager;
+
+    static DesktopId ReadActiveId() {
+        // Windows 11 Explorer publishes the active GUID even when the foreground
+        // is the taskbar. A single desktop can have only VirtualDesktopIDs.
+        constexpr auto key = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops";
+        for (auto value : {L"CurrentVirtualDesktop", L"VirtualDesktopIDs"}) {
+            DesktopId candidate{};
+            DWORD size = sizeof(candidate);
+            if (RegGetValueW(HKEY_CURRENT_USER, key, value, RRF_RT_REG_BINARY,
+                             nullptr, candidate.data(), &size) == ERROR_SUCCESS &&
+                size == sizeof(candidate) && candidate != DesktopId{}) {
+                return candidate;
+            }
+        }
+        return {};
+    }
+    Desktop() {
+        if (SUCCEEDED(CoCreateInstance(__uuidof(VirtualDesktopManager), nullptr, CLSCTX_ALL,
+                                       IID_PPV_ARGS(manager.put())))) id = ReadActiveId();
+    }
+    bool IsActive() const { return id != DesktopId{} && id == ReadActiveId(); }
+    ~Desktop() {
+        manager = nullptr;
+        if (SUCCEEDED(apartment)) CoUninitialize();
+    }
+    bool WindowId(HWND hwnd, DesktopId& result) const {
+        GUID guid{};
+        if (!manager || FAILED(manager->GetWindowDesktopId(hwnd, &guid))) return false;
+        memcpy(result.data(), &guid, sizeof(guid));
+        return true;
+    }
+    bool Contains(HWND hwnd) const {
+        DesktopId actual{};
+        BOOL current = FALSE;
+        return WindowId(hwnd, actual) && actual == id &&
+               SUCCEEDED(manager->IsWindowOnCurrentVirtualDesktop(hwnd, &current)) && current;
+    }
+};
 
 HMONITOR WindowMonitor(HWND hwnd) {
     return MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -1273,18 +1359,15 @@ struct Api {
     decltype(&ShowWindowAsync) show = ShowWindowAsync;
     decltype(&GetForegroundWindow) foreground = GetForegroundWindow;
     decltype(&SetForegroundWindow) focus = SetForegroundWindow;
-    decltype(&GetTickCount64) now = GetTickCount64;
 } api;
 
-bool Pending(const Batch& batch) {
-    return api.now() - batch.requestedAt < kPendingMilliseconds;
-}
-void Prune() {
+void Prune(const auto& desktop) {
     for (auto group = batches.begin(); group != batches.end();) {
         auto& batch = group->second;
         for (auto it = batch.windows.begin(); it != batch.windows.end();) {
+            DesktopId actual{};
             if (!api.owns(*it) || api.monitor(it->hwnd) != batch.monitor ||
-                (!api.iconic(it->hwnd) && !Pending(batch))) {
+                (desktop.WindowId(it->hwnd, actual) && actual != group->first.first)) {
                 api.forget(*it);
                 it = batch.windows.erase(it);
             } else ++it;
@@ -1294,50 +1377,66 @@ void Prune() {
     }
 }
 
-void Restore(Batch& batch) {
+void Restore(Batch& batch, const auto& desktop) {
     HWND focus = nullptr;
     // Enumeration is top-to-bottom; restore from bottom to top. Never use
     // TOPMOST/NOTOPMOST tricks, which would change an app's always-on-top state.
     for (auto it = batch.windows.rbegin(); it != batch.windows.rend(); ++it) {
         if (api.owns(*it) && api.monitor(it->hwnd) == batch.monitor &&
-            (api.iconic(it->hwnd) || Pending(batch))) {
-            // A quick second press also queues a restore behind an outstanding
-            // async minimize request instead of losing that window's record.
+            api.iconic(it->hwnd) && desktop.Contains(it->hwnd)) {
             if (api.show(it->hwnd, static_cast<int>(it->restoreCommand))) {
                 if (it->hwnd == batch.foreground) focus = it->hwnd;
             }
         }
         api.forget(*it);
     }
-    if (focus) api.focus(focus);
+    if (focus && desktop.Contains(focus)) api.focus(focus);
 }
 
-void ToggleMonitor(HMONITOR monitor) {
+void ForgetBatch(const Batch& batch) {
+    for (const auto& window : batch.windows) api.forget(window);
+}
+
+void ToggleMonitor(HMONITOR monitor, const auto& desktop) {
     std::lock_guard lock(mutex);
-    if (unloading || !monitor) return;
-    Prune();
-    if (auto existing = batches.find(monitor); existing != batches.end()) {
-        Restore(existing->second);
-        batches.erase(existing);
+    if (unloading || !monitor || desktop.id == DesktopId{}) return;
+    std::vector<Window> candidates;
+    if (!api.collect(monitor, candidates)) return;
+    std::erase_if(candidates, [&](const Window& w) { return !desktop.Contains(w.hwnd); });
+    if (!desktop.IsActive()) return;
+    Prune(desktop);
+    const Scope scope{desktop.id, monitor};
+    auto existing = batches.find(scope);
+    if (candidates.empty()) {
+        if (existing != batches.end()) {
+            Restore(existing->second, desktop);
+            batches.erase(existing);
+        }
         return;
     }
-    std::vector<Window> candidates;
-    if (!api.collect(monitor, candidates) || candidates.empty()) return;
-    auto& batch = batches[monitor];
+    // Once an app is visible again, this press starts a fresh show-desktop
+    // operation. Releasing the previous markers leaves those windows minimized.
+    auto& batch = batches[scope];
+    batch.windows.reserve(candidates.size());
+    ForgetBatch(batch);
+    batch.windows.clear();
     batch.monitor = monitor;
     batch.foreground = api.foreground();
-    batch.requestedAt = api.now();
     for (auto& window : candidates) {
         // Recheck after enumeration; a user or app may have changed its state.
         if (api.iconic(window.hwnd) || api.monitor(window.hwnd) != monitor ||
-            !api.mark(window)) continue;
+            !desktop.Contains(window.hwnd) || !api.mark(window)) continue;
         batch.windows.push_back(window);
         if (!api.show(window.hwnd, SW_MINIMIZE)) {
             api.forget(window);
             batch.windows.pop_back();
         }
     }
-    if (batch.windows.empty()) batches.erase(monitor);
+    if (batch.windows.empty()) batches.erase(scope);
+}
+
+void ToggleMonitor(HMONITOR monitor) {
+    if (monitor) ToggleMonitor(monitor, Desktop{});
 }
 
 HMONITOR SelectMonitor() {
@@ -1377,12 +1476,16 @@ BOOL Collect(std::vector<StartupSupport::SymbolHook>& targetHooks) {
     return TRUE;
 }
 
-void Shutdown() {
+void Shutdown(const auto& desktop) {
     std::lock_guard lock(mutex);
     unloading = true;
-    for (auto& [monitor, batch] : batches) Restore(batch);
+    for (auto& [scope, batch] : batches) {
+        if (scope.first == desktop.id) Restore(batch, desktop);
+        else ForgetBatch(batch);
+    }
     batches.clear();
 }
+void Shutdown() { Shutdown(Desktop{}); }
 }  // namespace ShowDesktop
 
 namespace Startup {

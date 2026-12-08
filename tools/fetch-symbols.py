@@ -61,7 +61,7 @@ start = source.split('namespace StartMenu {', 1)[1]
 # Optional legacy Alt+Tab hooks are deliberately excluded from the native Win11 check.
 win11 = win11.split('// For the old Win10', 1)[0]
 symbols = re.findall(r'LR"\(([^\n]*?)\)"', win11 + start)
-if len(symbols) != 14:
-    raise RuntimeError(f'Expected 14 required Win11 symbols, got {len(symbols)}; update the checker.')
+if len(symbols) != 13:
+    raise RuntimeError(f'Expected 13 required Win11 symbols, got {len(symbols)}; update the checker.')
 (args.cache / 'required.txt').write_text('\n'.join(symbols) + '\n', encoding='utf-8')
 print(f'Ready: {len(symbols)} required symbols across two modules.', flush=True)

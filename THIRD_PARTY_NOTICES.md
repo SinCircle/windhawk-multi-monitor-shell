@@ -5,7 +5,9 @@ This combined project is distributed under GPL-3.0-only. See LICENSE.
 ## Alt+Tab per monitor
 
 - Author: L3r0y and contributors.
-- Version: 1.2.
+- Version: 1.2, with the Windows 11 monitor-routing fix from 1.2.1 by m417z.
+- Compatibility fix: https://github.com/ramensoftware/windhawk-mods/commit/252ab7ccd45d327de7be502a255e1c9b126828df (retrieved 2026-11-16).
+- Version 1.2.1 input SHA-256: `80D38A60585776E4C55F78F5629D33A6E425E24F7A81F5EFE5AE88593A62631A`.
 - Source: https://github.com/ramensoftware/windhawk-mods/blob/main/mods/alt-tab-per-monitor.wh.cpp
 - Input: the user's installed source, copied on 2026-10-08 without altering the installation.
 - Input SHA-256: `155B569275DF24049189B52362B929657BB684D0C33EB9BB0D91ED414C624DE6`.
